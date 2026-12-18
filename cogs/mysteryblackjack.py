@@ -19,7 +19,7 @@ import discord
 from discord.ext import commands
 
 # --------------------------------------------------------------------------- #
-# CONFIG - edit these
+# CONFIG
 # --------------------------------------------------------------------------- #
 PLAY_IN_DM = False              # True = game runs in the player's DMs (keeps their intel private)
 MAX_TURNS = 30
@@ -28,7 +28,7 @@ WARNINGS = (15, 10, 5, 1)       # minutes remaining at which a warning message i
 MIN_ACES = 1                    # every deal contains at least this many Aces...
 MIN_FACES = 2                   # ...and at least this many face cards (J/Q/K)
 
-# Exactly 16 people. Rename freely (names or letters).
+# People or Values
 PEOPLE = [
     "Alicia", "Blake", "Carrie", "Dean", "Eliza", "Fuego", "Gloria", "Hyunjin",
     "Imani", "Jaxon", "Kira", "Lane", "Missy", "Nathan", "Olivia", "Pedro",
