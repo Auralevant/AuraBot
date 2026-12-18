@@ -5,13 +5,13 @@ Drop this file in your cogs folder and load it with:
     await bot.load_extension("cogs.mysteryblackjack")   # adjust the path to yours
 
 Commands:
-    !mysteryblackjack  (alias !mbj)   start your game
-    !mbjleaderboard    (alias !mbjlb) show scores for the current event seed
+    !mysteryblackjack  (aliases !mysterybj, !mbj)   start your game
 """
 
-import json
-import os
+import asyncio
 import random
+import secrets
+import time
 from functools import lru_cache, partial
 from itertools import combinations_with_replacement
 
@@ -21,12 +21,12 @@ from discord.ext import commands
 # --------------------------------------------------------------------------- #
 # CONFIG - edit these
 # --------------------------------------------------------------------------- #
-EVENT_SEED = "event-1"          # same seed = same hidden values for everyone. Change it per event.
-ALLOW_REPLAY = False            # False = one attempt per user per EVENT_SEED
 PLAY_IN_DM = False              # True = game runs in the player's DMs (keeps their intel private)
 MAX_TURNS = 30
-VIEW_TIMEOUT = 900              # seconds of inactivity before the game auto-ends and is scored
-RESULTS_FILE = "mysteryblackjack_results.json"
+TIME_LIMIT = 30 * 60            # seconds from the moment !mysteryblackjack is run; auto-ends after this
+WARNINGS = (15, 10, 5, 1)       # minutes remaining at which a warning message is sent
+MIN_ACES = 1                    # every deal contains at least this many Aces...
+MIN_FACES = 2                   # ...and at least this many face cards (J/Q/K)
 
 # Exactly 16 people. Rename freely (names or letters).
 PEOPLE = [
@@ -106,11 +106,20 @@ def _solvable(step: int, counts: tuple) -> bool:
     return False
 
 
-def deal(seed: str):
-    """Deterministic deal for a seed, re-rolled until all 5 slots can be filled with 21s."""
+def deal(seed):
+    """
+    Deal for one game. Re-rolled until:
+      - there are at least MIN_ACES Aces and MIN_FACES face cards among the people, and
+      - all 5 slots can be filled with exactly 21 (using each person once).
+    The same seed always gives the same deal.
+    """
     rng = random.Random(seed)
     while True:
         ranks = [rng.randrange(NUM_RANKS) for _ in PEOPLE]
+        if sum(1 for r in ranks if r == 0) < MIN_ACES:
+            continue
+        if sum(1 for r in ranks if r >= 10) < MIN_FACES:
+            continue
         counts = [0] * NUM_RANKS
         for r in ranks:
             counts[r] += 1
@@ -119,12 +128,18 @@ def deal(seed: str):
             return ranks
 
 
+def fmt_time(seconds) -> str:
+    seconds = int(round(seconds))
+    return f"{seconds // 60}:{seconds % 60:02d}"
+
+
 # --------------------------------------------------------------------------- #
 # GAME STATE
 # --------------------------------------------------------------------------- #
 class Game:
-    def __init__(self, ranks):
+    def __init__(self, ranks, seed=None):
         self.ranks = ranks
+        self.seed = seed
         self.turn = 0                                   # turns used
         self.cooldowns = {m: 0 for m in METHODS}
         self.log = []                                   # intel log lines
@@ -164,11 +179,15 @@ def names(idxs):
 # --------------------------------------------------------------------------- #
 class GameView(discord.ui.View):
     def __init__(self, cog, game, owner):
-        super().__init__(timeout=VIEW_TIMEOUT)
+        super().__init__(timeout=None)          # the 30-minute limit is enforced by our own timer
         self.cog = cog
         self.game = game
         self.owner = owner
         self.message = None
+        self.start_time = time.time()
+        self.deadline = self.start_time + TIME_LIMIT
+        self._timer = asyncio.create_task(self._deadline_watch())
+        self._correct = 0
         self.screen = "menu"        # menu | select | confirm | slot_pick | end_confirm
         self.method = None          # method key, or "submit"
         self.slot = None
@@ -183,11 +202,30 @@ class GameView(discord.ui.View):
                 "This isn't your game! Run `!mysteryblackjack` to start your own.", ephemeral=True
             )
             return False
+        if time.time() >= self.deadline and not self.game_finished():
+            await self.finish(interaction, reason="⏰ Your 30 minutes are up!")
+            return False
         return True
+
+    async def _deadline_watch(self):
+        for minutes in sorted(WARNINGS, reverse=True):
+            await asyncio.sleep(max(0, self.deadline - minutes * 60 - time.time()))
+            if self.game_finished():
+                return
+            if self.message is not None:
+                label = "1 minute" if minutes == 1 else f"{minutes} minutes"
+                try:
+                    await self.message.channel.send(
+                        f"{self.owner.mention} ⏰ **{label} remaining** in your Mystery Blackjack game!")
+                except discord.HTTPException:
+                    pass
+        await asyncio.sleep(max(0, self.deadline - time.time()))
+        if not self.game_finished():
+            await self.finish(reason="⏰ Your 30 minutes are up!")
 
     async def on_timeout(self):
         if not self.game_finished():
-            await self.finish(reason="⌛ Game timed out from inactivity.")
+            await self.finish(reason="⏰ Your 30 minutes are up!")
 
     def game_finished(self):
         return self.cog.active.get(self.owner.id) is not self
@@ -287,8 +325,10 @@ class GameView(discord.ui.View):
                     "**Submit** people into slots so each slot totals exactly **21** "
                     "(Aces = 1 or 11, J/Q/K = 10). Each person can only be used once.\n"
                     "Slots 1 & 2 need 2 people, Slots 3 & 4 need 3, Slot 5 needs 4.\n"
-                    f"Every action, Submit included, costs 1 turn. You have {MAX_TURNS}. "
-                    "Submissions are graded when the game ends."), inline=False)
+                    f"Every action, Submit included, costs 1 turn. You have {MAX_TURNS}, and "
+                    f"the last one is still playable. You also have {TIME_LIMIT // 60} minutes "
+                    "from now. Everything is graded and revealed when the game ends.\n"
+                    "You'll get warnings at 15, 10, 5 and 1 minute remaining."), inline=False)
 
         elif self.screen == "slot_pick":
             e.description = f"{self.header()}\n\n**📝 Submit:** pick a slot to fill."
@@ -433,7 +473,7 @@ class GameView(discord.ui.View):
             await self.refresh(interaction)
 
     # ---- ending ----------------------------------------------------------- #
-    def results_embed(self, reason):
+    def results_embed(self, reason, elapsed):
         g = self.game
         e = discord.Embed(title="🃏 Mystery Blackjack - Final Results", color=discord.Color.green())
         correct = 0
@@ -449,9 +489,14 @@ class GameView(discord.ui.View):
                             inline=False)
             else:
                 e.add_field(name=f"Slot {s} ({size})", value="*Not submitted* ❌", inline=False)
+        e.add_field(name="🔎 Everyone's cards", value="\n".join(
+            f"`{chr(65 + i)}` {PEOPLE[i]}: **{RANK_LABELS[g.ranks[i]]}**"
+            + (" *(used)*" if i in g.used_people else "")
+            for i in range(len(PEOPLE))), inline=False)
         e.description = (f"{reason}\n\n**{self.owner.display_name}** filled "
-                         f"**{correct}/{len(SLOTS)}** slots with exactly 21.")
-        e.set_footer(text=f"Turns used: {g.turn}/{MAX_TURNS}")
+                         f"**{correct}/{len(SLOTS)}** slots with exactly 21 in "
+                         f"**{fmt_time(elapsed)}**.")
+        e.set_footer(text=f"Turns used: {g.turn}/{MAX_TURNS} · Game seed: {g.seed}")
         self._correct = correct
         return e
 
@@ -459,8 +504,10 @@ class GameView(discord.ui.View):
         if self.game_finished():
             return
         self.cog.active.pop(self.owner.id, None)
-        embed = self.results_embed(reason)
-        self.cog.record(self.owner, self._correct, self.game.turn)
+        if self._timer is not asyncio.current_task():
+            self._timer.cancel()
+        elapsed = min(time.time() - self.start_time, TIME_LIMIT)
+        embed = self.results_embed(reason, elapsed)
         self.stop()
         if interaction is not None:
             await interaction.response.edit_message(embed=embed, view=None)
@@ -478,39 +525,15 @@ class MysteryBlackjack(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.active = {}                      # user id -> GameView
-        self.ranks = deal(EVENT_SEED)         # same hidden values for everyone this event
-        self.results = self._load()
-
-    # ---- persistence ------------------------------------------------------ #
-    def _load(self):
-        try:
-            with open(RESULTS_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except (OSError, ValueError):
-            return {}
-
-    def _save(self):
-        try:
-            with open(RESULTS_FILE, "w", encoding="utf-8") as f:
-                json.dump(self.results, f, indent=2)
-        except OSError:
-            pass
-
-    def record(self, user, slots, turns):
-        self.results.setdefault(EVENT_SEED, {})[str(user.id)] = {
-            "name": user.display_name, "slots": slots, "turns": turns,
-        }
-        self._save()
 
     # ---- commands --------------------------------------------------------- #
     @commands.command(name="mysteryblackjack", aliases=["mysterybj", "mbj"])
     async def mysteryblackjack(self, ctx: commands.Context):
         if ctx.author.id in self.active:
             return await ctx.send("You already have a game running! Finish it first.")
-        if not ALLOW_REPLAY and str(ctx.author.id) in self.results.get(EVENT_SEED, {}):
-            return await ctx.send("You've already played this event's Mystery Blackjack.")
 
-        game = Game(self.ranks)
+        seed = secrets.randbits(64)           # every game gets its own seed (and its own deal)
+        game = Game(deal(seed), seed)
         view = GameView(self, game, ctx.author)
         self.active[ctx.author.id] = view
 
@@ -523,18 +546,6 @@ class MysteryBlackjack(commands.Cog):
                 self.active.pop(ctx.author.id, None)
                 return await ctx.send("I couldn't DM you. Enable DMs from server members and retry.")
         view.message = await dest.send(embed=view.make_embed(), view=view)
-
-    @commands.command(name="mbjleaderboard", aliases=["mbjlb"])
-    async def leaderboard(self, ctx: commands.Context):
-        rows = list(self.results.get(EVENT_SEED, {}).values())
-        if not rows:
-            return await ctx.send("No finished games yet.")
-        rows.sort(key=lambda r: (-r["slots"], r["turns"]))   # most slots, then fewest turns
-        lines = [f"`{i}.` **{r['name']}** - {r['slots']}/{len(SLOTS)} slots ({r['turns']} turns)"
-                 for i, r in enumerate(rows[:15], 1)]
-        await ctx.send(embed=discord.Embed(title="🃏 Mystery Blackjack Leaderboard",
-                                           description="\n".join(lines),
-                                           color=discord.Color.gold()))
 
     def cog_unload(self):
         for view in list(self.active.values()):
